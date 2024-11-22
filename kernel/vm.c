@@ -15,6 +15,43 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[];  // trampoline.S
 
+void print_pte(pte_t pte, uint64 va, int level, int idx){
+  char *r = "-";
+  char *w = "-";
+  char *x = "-";
+  char *u = "-";
+  if (pte & PTE_R) r = "r";
+  if (pte & PTE_W) w = "w";
+  if (pte & PTE_X) x = "x";
+  if (pte & PTE_U) u = "u";
+  uint64 pa = PTE2PA(pte);
+
+  if(level == 2) printf("||idx: %d: pa: %p, flags: %s%s%s%s\n", idx, pa, r, w, x, u);
+  else if(level == 1) printf("||\t||idx: %d: pa: %p, flags: %s%s%s%s\n", idx, pa, r, w, x, u);
+  else printf("||\t||\t||idx: %d: va: %p -> pa: %p, flags: %s%s%s%s\n", idx, va, pa, r, w, x, u);
+}
+
+void print_pagetable(pagetable_t pgtbl , int level, uint64 va){
+  // there are 2^9 = 512 PTEs in a page table.
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pgtbl[i];
+    if ((pte & PTE_V)) {
+      uint64 new_va = va + (i << (12 + level*9));
+      print_pte(pte, new_va, level, i);
+      if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
+        //this PTE points to a lower-level page table.
+        uint64 child = PTE2PA(pte);
+        print_pagetable((pagetable_t) child, level-1, new_va);
+      }
+    }
+  }
+}
+
+void vmprint(pagetable_t pgtbl){
+  printf("page table %p\n", pgtbl);
+  print_pagetable(pgtbl, 2, 0);
+}
+
 /*
  * create a direct-map page table for the kernel.
  */
@@ -312,25 +349,16 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
   return 0;
 }
 
+extern int copyin_new(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len);
+extern int copyinstr_new(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max);
 // Copy from user to kernel.
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyin_new(pagetable, dst, srcva, len);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -338,38 +366,10 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyinstr_new(pagetable, dst, srcva, max);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // check if use global kpgtbl or not

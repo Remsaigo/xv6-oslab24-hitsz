@@ -21,6 +21,15 @@ static void freeproc(struct proc *p);
 
 extern char trampoline[];  // trampoline.S
 
+void sync_pagetable(pagetable_t u_pagetable, pagetable_t k_pagetable){
+  // there are 2^9 = 512 PTEs in a page table.
+  pagetable_t ul1_pagetable = (pagetable_t) PTE2PA(u_pagetable[0]);
+  pagetable_t kl1_pagetable = (pagetable_t) PTE2PA(k_pagetable[0]);
+  for(int i = 0; i < 96; i++){
+    kl1_pagetable[i] = ul1_pagetable[i];
+  }
+}
+
 // initialize the proc table at boot time.
 void procinit(void) {
   struct proc *p;
@@ -37,6 +46,8 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    //
+    p->kstack_pa = (uint64)pa;
   }
   kvminithart();
 }
@@ -77,6 +88,31 @@ int allocpid() {
   return pid;
 }
 
+void my_kvminit(struct proc* p){
+  p->k_pagetable = (pagetable_t)kalloc();
+  memset(p->k_pagetable, 0, PGSIZE);
+
+  // uart registers
+  mappages(p->k_pagetable, UART0, PGSIZE, UART0, PTE_R | PTE_W);
+
+  // virtio mmio disk interface
+  mappages(p->k_pagetable, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W);
+
+  // PLIC
+  mappages(p->k_pagetable, PLIC, 0x400000, PLIC, PTE_R | PTE_W);
+
+  // map kernel text executable and read-only.
+  extern char etext[];
+  mappages(p->k_pagetable, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X);
+
+  // map kernel data and the physical RAM we'll make use of.
+  mappages(p->k_pagetable, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W);
+
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  mappages(p->k_pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X);
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -111,6 +147,10 @@ found:
     return 0;
   }
 
+  //为进程分配内核页表
+  my_kvminit(p);
+  mappages(p->k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W);
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -120,6 +160,22 @@ found:
   return p;
 }
 
+void free_k_pagetable(pagetable_t pagetable, int level, int flag) {
+  // there are 2^9 = 512 PTEs in a page table.
+  for (int i = 0; i < 512; i++) {
+    if(level == 1 && i < 96 && flag)  continue;
+    pte_t pte = pagetable[i];
+    if ((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      if(level == 2 && i == 0) free_k_pagetable((pagetable_t)child, level - 1, 1);
+      else free_k_pagetable((pagetable_t)child, level - 1, 0);
+      pagetable[i] = 0;
+    }
+  }
+  kfree((void *)pagetable);
+}
+
 // free a proc structure and the data hanging from it,
 // including user pages.
 // p->lock must be held.
@@ -127,6 +183,11 @@ static void freeproc(struct proc *p) {
   if (p->trapframe) kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
+
+  //为进程释放内核页表
+  if (p->k_pagetable) free_k_pagetable(p->k_pagetable, 2, 0);
+  p->k_pagetable = 0;
+
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
@@ -202,6 +263,8 @@ void userinit(void) {
 
   p->state = RUNNABLE;
 
+  sync_pagetable(p->pagetable, p->k_pagetable);
+
   release(&p->lock);
 }
 
@@ -220,6 +283,7 @@ int growproc(int n) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  sync_pagetable(p->pagetable, p->k_pagetable);
   return 0;
 }
 
@@ -261,6 +325,8 @@ int fork(void) {
   pid = np->pid;
 
   np->state = RUNNABLE;
+
+  sync_pagetable(np->pagetable, np->k_pagetable);
 
   release(&np->lock);
 
@@ -430,7 +496,16 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        //将页表放到satp寄存器中
+        w_satp(MAKE_SATP(p->k_pagetable));
+        sfence_vma();
+
         swtch(&c->context, &p->context);
+
+        //恢复至全局内核页表
+        extern pagetable_t kernel_pagetable;
+        w_satp(MAKE_SATP(kernel_pagetable));
+        sfence_vma();
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
