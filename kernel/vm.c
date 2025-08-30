@@ -33,10 +33,11 @@ void print_pte(pte_t pte, uint64 va, int level, int idx){
 
 void print_pagetable(pagetable_t pgtbl , int level, uint64 va){
   // there are 2^9 = 512 PTEs in a page table.
-  for (int i = 0; i < 512; i++) {
+  for (uint64 i = 0; i < 512; i++) {
     pte_t pte = pgtbl[i];
     if ((pte & PTE_V)) {
       uint64 new_va = va + (i << (12 + level*9));
+      printf("va:%p, new_va: %p \n", va, new_va);
       print_pte(pte, new_va, level, i);
       if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
         //this PTE points to a lower-level page table.
